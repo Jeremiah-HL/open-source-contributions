@@ -1,47 +1,45 @@
-# Open-source contributions
+# 开源贡献
 
-I work on GPU inference performance in [vLLM](https://github.com/vllm-project/vllm): attention kernels, quantized KV caches and vision encoders, mostly in Triton.
+我在 [vLLM](https://github.com/vllm-project/vllm) 做 GPU 推理性能方面的工作：attention kernel、量化 KV cache 和视觉编码器，主要用 Triton 写。
+
+[English](README.en.md)
 
 ## vLLM
 
-| PR | What changed | Result | Status |
+| PR | 改了什么 | 结果 | 状态 |
 |---|---|---|---|
-| [#69170](https://github.com/vllm-project/vllm/pull/69170) | Triton attention reads quantized KV caches several bytes per load instead of one | Serving throughput +10% to +48% | Merged 2026-11-24 |
-| [#71803](https://github.com/vllm-project/vllm/pull/71803) | Inkling 2 vision encoder on RTX 50 series: bias add and cast moved into the GEMM kernel | Encoder GPU time -12% to -17% | Merged 2026-12-12 |
-| [#71013](https://github.com/vllm-project/vllm/pull/71013) | `fp8_e5m2` KV cache with FlashInfer on Hopper and RTX 50 series | Server generates instead of crashing | Merged 2026-12-27 |
-| [#78772](https://github.com/vllm-project/vllm/pull/78772) | MiniCPM5 attention gate kernel compiled once, not once per prompt length | About 78 ms of TTFT removed per new length | Draft |
+| [#69170](https://github.com/vllm-project/vllm/pull/69170) | Triton attention 读量化 KV cache，每条 load 指令从读 1 字节改为读多个字节 | 服务吞吐 +10% 到 +48% | 2026-11-24 合并 |
+| [#71803](https://github.com/vllm-project/vllm/pull/71803) | RTX 50 系列上的 Inkling 2 视觉编码器：加 bias 和类型转换并入 GEMM kernel | 编码器 GPU 时间 -12% 到 -17% | 2026-12-12 合并 |
+| [#71013](https://github.com/vllm-project/vllm/pull/71013) | Hopper 和 RTX 50 系列上，FlashInfer 配 `fp8_e5m2` KV cache | 服务能正常生成，不再崩溃 | 2026-12-27 合并 |
+| [#78772](https://github.com/vllm-project/vllm/pull/78772) | MiniCPM5 的 attention gate kernel 只编译一次，不再每种 prompt 长度编译一次 | 每遇到一个新长度，TTFT 少约 78 ms | 草稿 |
 
 ### [#69170](https://github.com/vllm-project/vllm/pull/69170) Vectorize per-token-head KV tile loads in Triton attention
 
-The Triton attention kernels read `int4`, `int8` and `fp8` per-token-head KV caches one byte per load instruction. The PR works out from the cache's strides and offsets the widest alignment the compiler can rely on, so the kernels load 8 or 4 bytes at a time.
+Triton attention kernel 读 `int4`、`int8`、`fp8` 的 per-token-head KV cache 时，每条 load 指令只读 1 个字节。这个 PR 根据 cache 的 stride 和偏移，算出编译器可以依赖的最大对齐宽度，让 kernel 一次读 8 或 4 个字节。
 
-- `vllm bench serve`, total token throughput: Qwen3-14B `int8` on an A100 from 3536 to 4701 tok/s (+33%), Qwen3-0.6B `fp8` on an RTX 5060 Ti from 9462 to 13958 tok/s (+48%). The smallest gain measured is +10% (Qwen3-8B `int4`).
-- Kernel output is bit-identical to main, and GSM8K scores stay within run-to-run noise.
-- +78 -1 lines in 3 files, test included. No change to the cache layout or memory use.
+- `vllm bench serve` 的总 token 吞吐：A100 上 Qwen3-14B `int8` 从 3536 升到 4701 tok/s（+33%），RTX 5060 Ti 上 Qwen3-0.6B `fp8` 从 9462 升到 13958 tok/s（+48%）。测到的最小提升是 +10%（Qwen3-8B `int4`）。
+- kernel 输出与 main 逐位相同，GSM8K 分数的差别在两次运行之间的波动范围内。
+- 3 个文件，+78 -1 行，含测试。cache 的内存布局和内存占用不变。
 
 ### [#71803](https://github.com/vllm-project/vllm/pull/71803) Inkling 2: add the vision linear bias in the SM12x K-group kernels
 
-On RTX 50 series cards the Inkling 2 image encoder stored each GEMM result in fp32, then added the bias and cast to bf16 in two more PyTorch kernels, each reading and writing the whole output again. The PR does both inside the GEMM kernel.
+在 RTX 50 系列显卡上，Inkling 2 图像编码器把每次 GEMM 的结果存成 fp32，再用两个 PyTorch kernel 分别加 bias 和转成 bf16，每个 kernel 都要把整个输出重新读写一遍。这个 PR 把这两步放进 GEMM kernel 里完成。
 
-- Image encoder GPU kernel time on an RTX 5090: -11.7% at 1024x1024, -17.4% at 2048x2048.
-- Encoder output is bitwise equal to main on every image size tested.
-- +58 -19 lines in 3 files.
+- RTX 5090 上图像编码器的 GPU kernel 时间：1024x1024 时 -11.7%，2048x2048 时 -17.4%。
+- 在测过的所有图像尺寸上，编码器输出与 main 逐位相同。
+- 3 个文件，+58 -19 行。
 
 ### [#71013](https://github.com/vllm-project/vllm/pull/71013) Fall back to native FlashInfer decode for an `fp8_e5m2` KV cache
 
-With `--kv-cache-dtype fp8_e5m2`, the FlashInfer backend on Hopper (SM90) and RTX 50 series (SM12x) decoded through a path that cannot read an e5m2 cache, so decode returned wrong output or hit an illegal memory access. The PR falls back to native decode for such a cache and logs a warning that names the alternative.
+使用 `--kv-cache-dtype fp8_e5m2` 时，FlashInfer 后端在 Hopper（SM90）和 RTX 50 系列（SM12x）上走的 decode 路径读不了 e5m2 cache，结果是输出错误或者非法内存访问。这个 PR 让这种 cache 退回原生 decode，并打印一条警告，说明可以换用哪个选项。
 
-- `vllm serve <model> --kv-cache-dtype fp8_e5m2` now starts and generates on both architectures.
-- `fp8` / `fp8_e4m3` and unquantized caches keep the fast decode path.
-- +65 -2 lines in 2 files.
+- `vllm serve <model> --kv-cache-dtype fp8_e5m2` 现在在两种架构上都能启动并生成。
+- `fp8` / `fp8_e4m3` 和未量化的 cache 仍然走快速 decode 路径。
+- 2 个文件，+65 -2 行。
 
-### [#78772](https://github.com/vllm-project/vllm/pull/78772) MiniCPM5: don't recompile the attention gate kernel per token count (draft)
+### [#78772](https://github.com/vllm-project/vllm/pull/78772) MiniCPM5: don't recompile the attention gate kernel per token count（草稿）
 
-The gate kernel took the element count as a compile-time constant, so Triton compiled a new variant inside the model step for every prompt length the process had not seen. The PR passes the count at run time.
+gate kernel 把元素个数当作编译期常量，所以进程每遇到一个没见过的 prompt 长度，Triton 就在模型的一步推理里编译一个新版本。这个 PR 改为在运行时传入元素个数。
 
-- On an RTX 5060 Ti with dummy weights, mean TTFT over 200 prompts of unseen lengths goes from 235 ms to 163 ms.
-- End-to-end results with the released weights on a Hopper card are still to be added before review.
-
-## How I work
-
-Every performance PR carries raw before/after logs from `vllm bench serve` or a profiler, a check that the output is unchanged (bit-identical where possible, `lm_eval` otherwise), and the smallest diff that does the job. I measure on an RTX 5060 Ti locally and on rented A100, RTX 5090 and Hopper cards.
+- RTX 5060 Ti、dummy weights 下，200 条长度此前未见过的 prompt，平均 TTFT 从 235 ms 降到 163 ms。
+- 用正式权重在 Hopper 显卡上的端到端结果还没补，补完再提交评审。
